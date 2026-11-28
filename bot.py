@@ -20,7 +20,8 @@ MEMORY_CHANCE = 0.07
 CATCHPHRASE_CHANCE = 0.02
 GESTURE_CHANCE = 0.02
 
-DB_NAME = "memory.db"
+DB_NAME = os.path.join("data", "memory.db")
+DDM_CHAT_ID = -1003946713217
 MAX_MEMORY_LENGTH = 300
 
 # Московское время: UTC+3
@@ -225,6 +226,8 @@ def find_insult(text):
 # =========================
 
 def init_database():
+    os.makedirs(os.path.dirname(DB_NAME), exist_ok=True)
+
     with sqlite3.connect(DB_NAME) as connection:
         connection.execute("""
             CREATE TABLE IF NOT EXISTS memories (
@@ -253,6 +256,17 @@ def init_database():
                 UNIQUE (chat_id, text)
             )
         """)
+
+        # Старые воспоминания не содержат ID исходного чата.
+        # Поэтому один раз переносим их в ДДМ.
+        # INSERT OR IGNORE не создаёт дубликаты при следующих запусках.
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO chat_memories (chat_id, text)
+            SELECT ?, text FROM memories
+            """,
+            (DDM_CHAT_ID,)
+        )
 
         # Отдельный мут для каждого чата.
         # muted_until = NULL означает бессрочный мут.
@@ -741,15 +755,6 @@ async def main():
         # =====================================
 
         count_user_insults(message)
-
-        # =====================================
-        # КОМАНДА ДЛЯ ПОЛУЧЕНИЯ ID ЧАТА
-        # Нужна один раз, чтобы перенести старые воспоминания в ДДМ.
-        # =====================================
-
-        if re.fullmatch(r"(?:пиздюк|пездюк) айди чата", original_text, re.IGNORECASE):
-            await message.reply(f"ID этого чата: {message.chat.id}")
-            return
 
         # =====================================
         # 2. КОМАНДА «ПОМОЛЧИ»
