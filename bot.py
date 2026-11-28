@@ -326,6 +326,16 @@ def get_random_memory(chat_id):
     return result[0] if result else None
 
 
+def get_chat_memory_count(chat_id):
+    with sqlite3.connect(DB_NAME) as connection:
+        result = connection.execute(
+            "SELECT COUNT(*) FROM chat_memories WHERE chat_id = ?",
+            (chat_id,)
+        ).fetchone()
+
+    return result[0]
+
+
 # =========================
 # СТАТИСТИКА ОСКОРБЛЕНИЙ
 # =========================
@@ -748,6 +758,20 @@ async def main():
         original_text = (
             message.text or message.caption or ""
         ).strip()
+
+        # ВРЕМЕННАЯ ДИАГНОСТИКА ПАМЯТИ ПО ЧАТАМ.
+        # Команда только читает количество записей и ничего не сохраняет.
+        if re.fullmatch(
+            r"п(?:и|е)здюк проверка памяти[.!?]*",
+            original_text,
+            re.IGNORECASE
+        ):
+            memory_count = get_chat_memory_count(message.chat.id)
+            await message.reply(
+                f"ID этого чата: {message.chat.id}\n"
+                f"Воспоминаний в этом чате: {memory_count}"
+            )
+            return
 
         # =====================================
         # 1. СЧЁТ ОСКОРБЛЕНИЙ
