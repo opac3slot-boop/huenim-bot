@@ -1,4 +1,3 @@
-
 import asyncio
 import os
 import random
@@ -245,6 +244,16 @@ def init_database():
             )
         """)
 
+        # Отдельная память для каждого чата.
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS chat_memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                UNIQUE (chat_id, text)
+            )
+        """)
+
         # Отдельный мут для каждого чата.
         # muted_until = NULL означает бессрочный мут.
         connection.execute("""
@@ -259,25 +268,25 @@ def init_database():
 # ПАМЯТЬ БОТА
 # =========================
 
-def remember_exact_text(text):
+def remember_exact_text(text, chat_id):
     if not text:
         return
 
     with sqlite3.connect(DB_NAME) as connection:
         connection.execute(
-            "INSERT OR IGNORE INTO memories (text) VALUES (?)",
-            (text,)
+            "INSERT OR IGNORE INTO chat_memories (chat_id, text) VALUES (?, ?)",
+            (chat_id, text)
         )
 
 
-def remember_text(text):
+def remember_text(text, chat_id):
     if not text or len(text) > MAX_MEMORY_LENGTH:
         return
 
     with sqlite3.connect(DB_NAME) as connection:
         connection.execute(
-            "INSERT OR IGNORE INTO memories (text) VALUES (?)",
-            (text,)
+            "INSERT OR IGNORE INTO chat_memories (chat_id, text) VALUES (?, ?)",
+            (chat_id, text)
         )
 
         words = re.findall(
@@ -288,15 +297,16 @@ def remember_text(text):
         for word in words:
             if len(word) >= 2:
                 connection.execute(
-                    "INSERT OR IGNORE INTO memories (text) VALUES (?)",
-                    (word,)
+                    "INSERT OR IGNORE INTO chat_memories (chat_id, text) VALUES (?, ?)",
+                    (chat_id, word)
                 )
 
 
-def get_random_memory():
+def get_random_memory(chat_id):
     with sqlite3.connect(DB_NAME) as connection:
         result = connection.execute(
-            "SELECT text FROM memories ORDER BY RANDOM() LIMIT 1"
+            "SELECT text FROM chat_memories WHERE chat_id = ? ORDER BY RANDOM() LIMIT 1",
+            (chat_id,)
         ).fetchone()
 
     return result[0] if result else None
@@ -733,6 +743,15 @@ async def main():
         count_user_insults(message)
 
         # =====================================
+        # КОМАНДА ДЛЯ ПОЛУЧЕНИЯ ID ЧАТА
+        # Нужна один раз, чтобы перенести старые воспоминания в ДДМ.
+        # =====================================
+
+        if re.fullmatch(r"(?:пиздюк|пездюк) айди чата", original_text, re.IGNORECASE):
+            await message.reply(f"ID этого чата: {message.chat.id}")
+            return
+
+        # =====================================
         # 2. КОМАНДА «ПОМОЛЧИ»
         # =====================================
 
@@ -857,7 +876,7 @@ async def main():
             phrase = say_match.group(1).strip()
 
             if phrase:
-                remember_exact_text(phrase)
+                remember_exact_text(phrase, message.chat.id)
                 await message.reply(phrase)
 
             return
@@ -911,7 +930,7 @@ async def main():
         # =====================================
 
         if PIIZDYUK_PATTERN.search(original_text):
-            remember_text(original_text)
+            remember_text(original_text, message.chat.id)
 
             await message.reply(
                 random.choice(PIIZDYUK_RESPONSES)
@@ -925,7 +944,7 @@ async def main():
         insult_response = find_insult(original_text)
 
         if insult_response:
-            remember_text(original_text)
+            remember_text(original_text, message.chat.id)
             await message.reply(insult_response)
             return
 
@@ -955,8 +974,8 @@ async def main():
         # =====================================
 
         if original_text:
-            memory = get_random_memory()
-            remember_text(original_text)
+            memory = get_random_memory(message.chat.id)
+            remember_text(original_text, message.chat.id)
 
             if memory and random.random() < MEMORY_CHANCE:
                 await message.answer(memory)
