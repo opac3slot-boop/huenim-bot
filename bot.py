@@ -277,6 +277,47 @@ def init_database():
             )
         """)
 
+        # Индивидуальная вероятность хуенимов для каждого чата.
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS huenim_settings (
+                chat_id INTEGER PRIMARY KEY,
+                chance INTEGER NOT NULL CHECK (chance >= 0 AND chance <= 100)
+            )
+        """)
+
+        # ID сообщений, которые бот отправил именно из памяти.
+        # Это позволяет отличать воспоминания от щелбанов и других реплик.
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS memory_messages (
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                PRIMARY KEY (chat_id, message_id)
+            )
+        """)
+
+        # Активная стрелка и её участники сохраняются при перезапуске.
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS arrow_games (
+                chat_id INTEGER PRIMARY KEY,
+                initiator_id INTEGER NOT NULL,
+                prompt_message_id INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                confirm_message_id INTEGER
+            )
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS arrow_members (
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                username TEXT,
+                first_name TEXT,
+                team INTEGER NOT NULL CHECK (team IN (1, 2)),
+                PRIMARY KEY (chat_id, user_id)
+            )
+        """)
+
 
 # =========================
 # ПАМЯТЬ БОТА
@@ -334,6 +375,63 @@ def get_chat_memory_count(chat_id):
         ).fetchone()
 
     return result[0]
+
+
+def forget_memory(text, chat_id):
+    if not text:
+        return False
+
+    with sqlite3.connect(DB_NAME) as connection:
+        cursor = connection.execute(
+            "DELETE FROM chat_memories WHERE chat_id = ? AND text = ?",
+            (chat_id, text)
+        )
+        return cursor.rowcount > 0
+
+
+def remember_memory_message(chat_id, message_id, text):
+    with sqlite3.connect(DB_NAME) as connection:
+        connection.execute(
+            "INSERT OR REPLACE INTO memory_messages (chat_id, message_id, text) VALUES (?, ?, ?)",
+            (chat_id, message_id, text)
+        )
+
+
+def get_memory_message(chat_id, message_id):
+    with sqlite3.connect(DB_NAME) as connection:
+        row = connection.execute(
+            "SELECT text FROM memory_messages WHERE chat_id = ? AND message_id = ?",
+            (chat_id, message_id)
+        ).fetchone()
+    return row[0] if row else None
+
+
+def delete_memory_message(chat_id, message_id):
+    with sqlite3.connect(DB_NAME) as connection:
+        connection.execute(
+            "DELETE FROM memory_messages WHERE chat_id = ? AND message_id = ?",
+            (chat_id, message_id)
+        )
+
+
+def get_huenim_chance(chat_id):
+    with sqlite3.connect(DB_NAME) as connection:
+        row = connection.execute(
+            "SELECT chance FROM huenim_settings WHERE chat_id = ?",
+            (chat_id,)
+        ).fetchone()
+    return (row[0] / 100) if row else HUENIM_CHANCE
+
+
+def set_huenim_chance(chat_id, percent):
+    with sqlite3.connect(DB_NAME) as connection:
+        connection.execute(
+            """
+            INSERT INTO huenim_settings (chat_id, chance) VALUES (?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET chance = excluded.chance
+            """,
+            (chat_id, percent)
+        )
 
 
 # =========================
@@ -616,6 +714,41 @@ UNMUTE_COMMAND_PATTERN = re.compile(
     re.IGNORECASE
 )
 
+HUENIM_CHANCE_COMMAND_PATTERN = re.compile(
+    r"^\s*п(?:и|е)здюк\s+хуеним(?:\s+([+-]?\d+))?\s*[.!?]*\s*$",
+    re.IGNORECASE
+)
+
+FORGET_PATTERN = re.compile(
+    r"^\s*п(?:и|е)здюк\s+забудь\s*[.!?]*\s*$",
+    re.IGNORECASE
+)
+
+REMEMBER_REPLY_PATTERN = re.compile(
+    r"^\s*п(?:и|е)здюк\s+запомни\s*[.!?]*\s*$",
+    re.IGNORECASE
+)
+
+RECALL_PATTERN = re.compile(
+    r"^\s*п(?:и|е)здюк\s+вспомни\s*[.!?]*\s*$",
+    re.IGNORECASE
+)
+
+FIGHT_PATTERN = re.compile(
+    r"^\s*п(?:и|е)здюк\s+драка\s*[.!?]*\s*$",
+    re.IGNORECASE
+)
+
+ARROW_START_PATTERN = re.compile(
+    r"^\s*п(?:и|е)здюк\s+стрелка\s*[.!?]*\s*$",
+    re.IGNORECASE
+)
+
+ARROW_FINISH_PATTERN = re.compile(
+    r"^\s*п(?:и|е)здюк\s+закончить\s+набор\s*[.!?]*\s*$",
+    re.IGNORECASE
+)
+
 
 def parse_mute_duration(amount, unit):
     amount = int(amount)
@@ -730,6 +863,71 @@ def get_reply_target(message: Message):
 
 
 # =========================
+# СТРЕЛКА
+# =========================
+
+def get_arrow_game(chat_id):
+    with sqlite3.connect(DB_NAME) as connection:
+        row = connection.execute(
+            "SELECT initiator_id, prompt_message_id, status, confirm_message_id FROM arrow_games WHERE chat_id = ?",
+            (chat_id,)
+        ).fetchone()
+    return row
+
+
+def start_arrow_game(chat_id, initiator_id, prompt_message_id):
+    with sqlite3.connect(DB_NAME) as connection:
+        connection.execute("DELETE FROM arrow_members WHERE chat_id = ?", (chat_id,))
+        connection.execute(
+            """INSERT OR REPLACE INTO arrow_games
+               (chat_id, initiator_id, prompt_message_id, status, confirm_message_id)
+               VALUES (?, ?, ?, 'registering', NULL)""",
+            (chat_id, initiator_id, prompt_message_id)
+        )
+
+
+def add_arrow_member(chat_id, user, team):
+    with sqlite3.connect(DB_NAME) as connection:
+        connection.execute(
+            """INSERT INTO arrow_members (chat_id, user_id, username, first_name, team)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(chat_id, user_id) DO UPDATE SET
+               username = excluded.username, first_name = excluded.first_name, team = excluded.team""",
+            (chat_id, user.id, user.username, user.first_name, team)
+        )
+
+
+def get_arrow_teams(chat_id):
+    with sqlite3.connect(DB_NAME) as connection:
+        rows = connection.execute(
+            "SELECT user_id, username, first_name, team FROM arrow_members WHERE chat_id = ? ORDER BY team, first_name",
+            (chat_id,)
+        ).fetchall()
+    return ([r for r in rows if r[3] == 1], [r for r in rows if r[3] == 2])
+
+
+def set_arrow_confirmation(chat_id, message_id):
+    with sqlite3.connect(DB_NAME) as connection:
+        connection.execute(
+            "UPDATE arrow_games SET status = 'confirming', confirm_message_id = ? WHERE chat_id = ?",
+            (message_id, chat_id)
+        )
+
+
+def finish_arrow_game(chat_id):
+    with sqlite3.connect(DB_NAME) as connection:
+        connection.execute("DELETE FROM arrow_members WHERE chat_id = ?", (chat_id,))
+        connection.execute("DELETE FROM arrow_games WHERE chat_id = ?", (chat_id,))
+
+
+def format_arrow_team(team):
+    return ", ".join(
+        make_user_mention(user_id, username, first_name)
+        for user_id, username, first_name, _ in team
+    ) or "никого"
+
+
+# =========================
 # ЗАПУСК БОТА
 # =========================
 
@@ -774,11 +972,177 @@ async def main():
             return
 
         # =====================================
+        # НОВЫЕ КОМАНДЫ: ПАМЯТЬ И НАСТРОЙКИ
+        # =====================================
+
+        huenim_match = HUENIM_CHANCE_COMMAND_PATTERN.fullmatch(original_text)
+        if huenim_match:
+            value = huenim_match.group(1)
+            if value is None:
+                percent = round(get_huenim_chance(message.chat.id) * 100)
+                await message.reply(f"сейчас вероятность хуенимов — {percent}%")
+            else:
+                percent = int(value)
+                if not 0 <= percent <= 100:
+                    await message.reply("процент должен быть от 0 до 100")
+                else:
+                    set_huenim_chance(message.chat.id, percent)
+                    await message.reply(f"вероятность хуенимов теперь {percent}%")
+            return
+
+        if FORGET_PATTERN.fullmatch(original_text):
+            replied = message.reply_to_message
+            if (not replied or not replied.from_user
+                    or replied.from_user.id != bot_user_id):
+                # Без реплая или в ответ на чужую реплику команду игнорируем.
+                return
+            remembered_text = get_memory_message(
+                message.chat.id, replied.message_id
+            )
+            if remembered_text is None:
+                # Это сообщение бота не было отправлено из памяти.
+                return
+            if forget_memory(remembered_text, message.chat.id):
+                await message.reply("ладно, забыл")
+            else:
+                await message.reply("я такого не помню")
+            delete_memory_message(message.chat.id, replied.message_id)
+            return
+
+        if REMEMBER_REPLY_PATTERN.fullmatch(original_text):
+            replied = message.reply_to_message
+            if not replied or not replied.from_user or replied.from_user.is_bot:
+                await message.reply("ответь на сообщение участника, которое нужно запомнить")
+                return
+            remembered_text = (replied.text or replied.caption or "").strip()
+            if not remembered_text:
+                await message.reply("в этом сообщении нет текста")
+                return
+            remember_exact_text(remembered_text, message.chat.id)
+            await message.reply("запомнил")
+            return
+
+        if RECALL_PATTERN.fullmatch(original_text):
+            memory = get_random_memory(message.chat.id)
+            if memory:
+                sent = await message.answer(memory)
+                remember_memory_message(message.chat.id, sent.message_id, memory)
+            else:
+                await message.reply("пока нечего вспоминать")
+            return
+
+        # =====================================
         # 1. СЧЁТ ОСКОРБЛЕНИЙ
         # Работает даже во время мута.
         # =====================================
 
         count_user_insults(message)
+
+        # =====================================
+        # ДРАКА
+        # =====================================
+
+        if FIGHT_PATTERN.fullmatch(original_text):
+            target = get_reply_target(message)
+            if target is None:
+                return
+            if target.id == bot_user_id:
+                opponent = "пиздюк"
+            else:
+                opponent = make_user_mention(
+                    target.id, target.username, target.first_name
+                )
+            challenger = make_user_mention(
+                message.from_user.id,
+                message.from_user.username,
+                message.from_user.first_name
+            )
+            winner = random.choice(["challenger", "opponent"])
+            if winner == "challenger":
+                result = challenger
+            else:
+                result = opponent
+            await message.reply(
+                f"ДРАКА! {challenger} против {opponent}.\n"
+                f"ПОБЕДИТЕЛЬ — {result}!"
+            )
+            return
+
+        # =====================================
+        # СТРЕЛКА: НАЧАЛО И РЕГИСТРАЦИЯ
+        # =====================================
+
+        if ARROW_START_PATTERN.fullmatch(original_text):
+            if message.chat.type not in ("group", "supergroup"):
+                await message.reply("стрелки устраиваем только в группе")
+                return
+            existing_game = get_arrow_game(message.chat.id)
+            if existing_game:
+                await message.reply("стрелка уже собирается")
+                return
+            sent = await message.reply(
+                "СТРЕЛКА\n\n"
+                "чтобы вступить, отправьте цифру 1 или 2 ответом на это сообщение.\n\n"
+                "1 — первая команда.\n\n"
+                "2 — вторая команда."
+            )
+            start_arrow_game(
+                message.chat.id, message.from_user.id, sent.message_id
+            )
+            return
+
+        game = get_arrow_game(message.chat.id)
+        if game:
+            initiator_id, prompt_message_id, status, confirm_message_id = game
+
+            if status == "registering":
+                if (message.reply_to_message
+                        and message.reply_to_message.from_user
+                        and message.reply_to_message.from_user.id == bot_user_id
+                        and message.reply_to_message.message_id == prompt_message_id
+                        and original_text in ("1", "2")):
+                    team = int(original_text)
+                    add_arrow_member(message.chat.id, message.from_user, team)
+                    await message.reply(f"ты в команде {team}")
+                    return
+
+                if ARROW_FINISH_PATTERN.fullmatch(original_text):
+                    if message.from_user.id != initiator_id:
+                        return
+                    team1, team2 = get_arrow_teams(message.chat.id)
+                    if len(team1) < 2 or len(team2) < 2:
+                        await message.reply(
+                            "в каждой команде должно быть хотя бы два человека"
+                        )
+                        return
+                    summary = (
+                        f"команда 1: {format_arrow_team(team1)}\n\n"
+                        f"команда 2: {format_arrow_team(team2)}\n\n"
+                        "начинаем?"
+                    )
+                    sent = await message.reply(summary)
+                    set_arrow_confirmation(message.chat.id, sent.message_id)
+                    return
+
+            elif status == "confirming":
+                if (message.from_user.id == initiator_id
+                        and message.reply_to_message
+                        and message.reply_to_message.from_user
+                        and message.reply_to_message.from_user.id == bot_user_id
+                        and message.reply_to_message.message_id == confirm_message_id):
+                    answer = original_text.casefold().strip(" .!?\t\n")
+                    if answer in ("да", "д", "yes", "y"):
+                        team1, team2 = get_arrow_teams(message.chat.id)
+                        winning_team = random.choice([1, 2])
+                        await message.reply(
+                            f"ПОБЕДИЛА КОМАНДА {winning_team}!\n\n"
+                            f"команда {3 - winning_team}, отсосите."
+                        )
+                        finish_arrow_game(message.chat.id)
+                    elif answer in ("нет", "н", "no", "n"):
+                        await message.reply("стрелка отменяется")
+                        finish_arrow_game(message.chat.id)
+                    return
 
         # =====================================
         # 2. КОМАНДА «ПОМОЛЧИ»
@@ -1007,12 +1371,15 @@ async def main():
             remember_text(original_text, message.chat.id)
 
             if memory and random.random() < MEMORY_CHANCE:
-                await message.answer(memory)
+                sent = await message.answer(memory)
+                remember_memory_message(
+                    message.chat.id, sent.message_id, memory
+                )
                 return
 
         # =====================================
         # 15. ХУЕНИМЫ — ОТВЕТОМ
-        # Шанс: 25%.
+        # Шанс по настройке текущего чата.
         # =====================================
 
         if not original_text:
@@ -1033,7 +1400,7 @@ async def main():
         if len(clean_text) < 4:
             return
 
-        if random.random() >= HUENIM_CHANCE:
+        if random.random() >= get_huenim_chance(message.chat.id):
             return
 
         response = make_huenim(clean_text)
