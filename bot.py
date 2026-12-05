@@ -7,7 +7,15 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot, Dispatcher
-from aiogram.types import Message
+from aiogram.types import Message, FSInputFile
+
+from demotivator import (
+    init_demotivator_database,
+    archive_photo,
+    get_demotivator_chance,
+    set_demotivator_chance,
+    create_demotivator,
+)
 
 
 # =========================
@@ -247,7 +255,6 @@ def init_database():
             )
         """)
 
-        # Отдельная память для каждого чата.
         connection.execute("""
             CREATE TABLE IF NOT EXISTS chat_memories (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -257,9 +264,6 @@ def init_database():
             )
         """)
 
-        # Старые воспоминания не содержат ID исходного чата.
-        # Поэтому один раз переносим их в ДДМ.
-        # INSERT OR IGNORE не создаёт дубликаты при следующих запусках.
         connection.execute(
             """
             INSERT OR IGNORE INTO chat_memories (chat_id, text)
@@ -268,8 +272,6 @@ def init_database():
             (DDM_CHAT_ID,)
         )
 
-        # Отдельный мут для каждого чата.
-        # muted_until = NULL означает бессрочный мут.
         connection.execute("""
             CREATE TABLE IF NOT EXISTS bot_mutes (
                 chat_id INTEGER PRIMARY KEY,
@@ -277,7 +279,6 @@ def init_database():
             )
         """)
 
-        # Индивидуальная вероятность хуенимов для каждого чата.
         connection.execute("""
             CREATE TABLE IF NOT EXISTS huenim_settings (
                 chat_id INTEGER PRIMARY KEY,
@@ -285,8 +286,6 @@ def init_database():
             )
         """)
 
-        # ID сообщений, которые бот отправил именно из памяти.
-        # Это позволяет отличать воспоминания от щелбанов и других реплик.
         connection.execute("""
             CREATE TABLE IF NOT EXISTS memory_messages (
                 chat_id INTEGER NOT NULL,
@@ -296,7 +295,6 @@ def init_database():
             )
         """)
 
-        # Активная стрелка и её участники сохраняются при перезапуске.
         connection.execute("""
             CREATE TABLE IF NOT EXISTS arrow_games (
                 chat_id INTEGER PRIMARY KEY,
@@ -597,10 +595,6 @@ def format_ranking(rows, title):
 # =========================
 
 def set_mute(chat_id, duration_seconds=None):
-    """
-    duration_seconds=None — бессрочный мут.
-    Иначе сохраняем точное время окончания.
-    """
     muted_until = None
 
     if duration_seconds is not None:
@@ -639,7 +633,6 @@ def is_muted(chat_id):
 
         muted_until = row[0]
 
-        # NULL означает бессрочный мут.
         if muted_until is None:
             return True
 
@@ -648,7 +641,6 @@ def is_muted(chat_id):
         if now < muted_until:
             return True
 
-        # Время мута истекло — автоматически снимаем его.
         connection.execute(
             "DELETE FROM bot_mutes WHERE chat_id = ?",
             (chat_id,)
@@ -696,7 +688,6 @@ SHCHELBAN_PATTERN = re.compile(
     re.IGNORECASE
 )
 
-# Поддерживаются секунды, минуты, часы, дни и недели.
 MUTE_COMMAND_PATTERN = re.compile(
     r"^\s*п(?:и|е)здюк\s+помолчи"
     r"(?:\s+(\d+)\s*"
@@ -746,6 +737,19 @@ ARROW_START_PATTERN = re.compile(
 
 ARROW_FINISH_PATTERN = re.compile(
     r"^\s*п(?:и|е)здюк\s+закончить\s+набор\s*[.!?]*\s*$",
+    re.IGNORECASE
+)
+
+# Команды демотиватора:
+# пиздюк демотиватор
+# пиздюк демотиватор шанс
+# пиздюк демотиватор 5
+# пиздюк демотиватор 0
+
+DEMOTIVATOR_COMMAND_PATTERN = re.compile(
+    r"^\s*п(?:и|е)здюк\s+демотиватор"
+    r"(?:\s+([+-]?\d+|шанс))?"
+    r"\s*[.!?]*\s*$",
     re.IGNORECASE
 )
 
@@ -928,6 +932,55 @@ def format_arrow_team(team):
 
 
 # =========================
+# ДЕМОТИВАТОРЫ
+# =========================
+
+async def send_demotivator(message: Message, automatic=False):
+    """
+    Создаёт и отправляет демотиватор.
+    При автоматическом запуске отсутствие фото или памяти
+    не сопровождается сообщением об ошибке.
+    """
+
+    path = None
+
+    try:
+        path, error = create_demotivator(
+            message.chat.id,
+            DB_NAME
+        )
+
+        if error or not path:
+            if not automatic:
+                await message.reply(
+                    f"не получилось сделать демотиватор: {error or 'неизвестная ошибка'}"
+                )
+            return
+
+        photo = FSInputFile(path)
+        await message.answer_photo(photo)
+
+    except Exception as error:
+        print(
+            f"Ошибка создания демотиватора в чате "
+            f"{message.chat.id}: {error}"
+        )
+
+        if not automatic:
+            await message.reply(
+                "не получилось создать демотиватор. "
+                "Подробности ошибки записаны в журнал бота."
+            )
+
+    finally:
+        if path and os.path.isfile(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
+# =========================
 # ЗАПУСК БОТА
 # =========================
 
@@ -938,6 +991,10 @@ async def main():
         raise RuntimeError("BOT_TOKEN не задан")
 
     init_database()
+
+    # Создаём дополнительные таблицы демотиваторов.
+    # Существующие таблицы и записи не удаляются.
+    init_demotivator_database(DB_NAME)
 
     bot = Bot(token=token)
     dp = Dispatcher()
@@ -953,12 +1010,49 @@ async def main():
         if message.from_user.is_bot:
             return
 
+        # =====================================
+        # АРХИВ ФОТОГРАФИЙ
+        # Сохраняем до остальных обработчиков,
+        # чтобы ранние return не мешали архивированию.
+        # =====================================
+
+        if message.photo:
+            try:
+                await archive_photo(message, bot, DB_NAME)
+            except Exception as error:
+                print(
+                    f"Ошибка сохранения фотографии "
+                    f"в чате {message.chat.id}: {error}"
+                )
+
         original_text = (
             message.text or message.caption or ""
         ).strip()
 
-        # ВРЕМЕННАЯ ДИАГНОСТИКА ПАМЯТИ ПО ЧАТАМ.
-        # Команда только читает количество записей и ничего не сохраняет.
+        # =====================================
+        # АВТОМАТИЧЕСКИЙ ДЕМОТИВАТОР
+        # Вероятность отдельно для каждого чата.
+        # По умолчанию — 1%.
+        # =====================================
+
+        if message.chat.type in ("group", "supergroup"):
+            is_demotivator_command = bool(
+                DEMOTIVATOR_COMMAND_PATTERN.fullmatch(original_text)
+            )
+
+            if (
+                not is_demotivator_command
+                and not is_muted(message.chat.id)
+                and random.random() < (
+                    get_demotivator_chance(message.chat.id) / 100
+                )
+            ):
+                await send_demotivator(message, automatic=True)
+
+        # =====================================
+        # ВРЕМЕННАЯ ДИАГНОСТИКА ПАМЯТИ
+        # =====================================
+
         if re.fullmatch(
             r"п(?:и|е)здюк проверка памяти[.!?]*",
             original_text,
@@ -972,63 +1066,173 @@ async def main():
             return
 
         # =====================================
-        # НОВЫЕ КОМАНДЫ: ПАМЯТЬ И НАСТРОЙКИ
+        # КОМАНДЫ ПАМЯТИ И НАСТРОЕК
         # =====================================
 
         huenim_match = HUENIM_CHANCE_COMMAND_PATTERN.fullmatch(original_text)
+
         if huenim_match:
             value = huenim_match.group(1)
+
             if value is None:
-                percent = round(get_huenim_chance(message.chat.id) * 100)
-                await message.reply(f"сейчас вероятность хуенимов — {percent}%")
+                percent = round(
+                    get_huenim_chance(message.chat.id) * 100
+                )
+                await message.reply(
+                    f"сейчас вероятность хуенимов — {percent}%"
+                )
             else:
                 percent = int(value)
+
                 if not 0 <= percent <= 100:
-                    await message.reply("процент должен быть от 0 до 100")
+                    await message.reply(
+                        "процент должен быть от 0 до 100"
+                    )
                 else:
                     set_huenim_chance(message.chat.id, percent)
-                    await message.reply(f"вероятность хуенимов теперь {percent}%")
+                    await message.reply(
+                        f"вероятность хуенимов теперь {percent}%"
+                    )
+
             return
+
+        # =====================================
+        # КОМАНДЫ ДЕМОТИВАТОРА
+        # =====================================
+
+        demotivator_match = DEMOTIVATOR_COMMAND_PATTERN.fullmatch(
+            original_text
+        )
+
+        if demotivator_match:
+            value = demotivator_match.group(1)
+
+            if value is None:
+                # Ручное создание демотиватора.
+                await send_demotivator(message, automatic=False)
+                return
+
+            if value.lower() == "шанс":
+                percent = get_demotivator_chance(message.chat.id)
+
+                await message.reply(
+                    f"сейчас вероятность демотиватора — {percent}%"
+                )
+                return
+
+            percent = int(value)
+
+            if not 0 <= percent <= 100:
+                await message.reply(
+                    "процент должен быть от 0 до 100"
+                )
+                return
+
+            set_demotivator_chance(
+                message.chat.id,
+                percent,
+                DB_NAME
+            )
+
+            if percent == 0:
+                await message.reply(
+                    "автоматические демотиваторы отключены"
+                )
+            else:
+                await message.reply(
+                    f"вероятность демотиватора теперь {percent}%"
+                )
+
+            return
+
+        # =====================================
+        # ЗАБЫТЬ ВОСПОМИНАНИЕ
+        # =====================================
 
         if FORGET_PATTERN.fullmatch(original_text):
             replied = message.reply_to_message
-            if (not replied or not replied.from_user
-                    or replied.from_user.id != bot_user_id):
-                # Без реплая или в ответ на чужую реплику команду игнорируем.
+
+            if (
+                not replied
+                or not replied.from_user
+                or replied.from_user.id != bot_user_id
+            ):
                 return
+
             remembered_text = get_memory_message(
-                message.chat.id, replied.message_id
+                message.chat.id,
+                replied.message_id
             )
+
             if remembered_text is None:
-                # Это сообщение бота не было отправлено из памяти.
                 return
+
             if forget_memory(remembered_text, message.chat.id):
                 await message.reply("ладно, забыл")
             else:
                 await message.reply("я такого не помню")
-            delete_memory_message(message.chat.id, replied.message_id)
+
+            delete_memory_message(
+                message.chat.id,
+                replied.message_id
+            )
             return
+
+        # =====================================
+        # ЗАПОМНИТЬ СООБЩЕНИЕ
+        # =====================================
 
         if REMEMBER_REPLY_PATTERN.fullmatch(original_text):
             replied = message.reply_to_message
-            if not replied or not replied.from_user or replied.from_user.is_bot:
-                await message.reply("ответь на сообщение участника, которое нужно запомнить")
+
+            if (
+                not replied
+                or not replied.from_user
+                or replied.from_user.is_bot
+            ):
+                await message.reply(
+                    "ответь на сообщение участника, которое нужно запомнить"
+                )
                 return
-            remembered_text = (replied.text or replied.caption or "").strip()
+
+            remembered_text = (
+                replied.text or replied.caption or ""
+            ).strip()
+
             if not remembered_text:
-                await message.reply("в этом сообщении нет текста")
+                await message.reply(
+                    "в этом сообщении нет текста"
+                )
                 return
-            remember_exact_text(remembered_text, message.chat.id)
+
+            remember_exact_text(
+                remembered_text,
+                message.chat.id
+            )
+
             await message.reply("запомнил")
             return
 
+        # =====================================
+        # ВСПОМНИТЬ
+        # =====================================
+
         if RECALL_PATTERN.fullmatch(original_text):
             memory = get_random_memory(message.chat.id)
+
             if memory:
                 sent = await message.answer(memory)
-                remember_memory_message(message.chat.id, sent.message_id, memory)
+
+                remember_memory_message(
+                    message.chat.id,
+                    sent.message_id,
+                    memory
+                )
             else:
-                await message.reply("пока нечего вспоминать")
+                await message.reply(
+                    "пока нечего вспоминать"
+                )
+
             return
 
         # =====================================
@@ -1044,24 +1248,35 @@ async def main():
 
         if FIGHT_PATTERN.fullmatch(original_text):
             target = get_reply_target(message)
+
             if target is None:
                 return
+
             if target.id == bot_user_id:
                 opponent = "пиздюк"
             else:
                 opponent = make_user_mention(
-                    target.id, target.username, target.first_name
+                    target.id,
+                    target.username,
+                    target.first_name
                 )
+
             challenger = make_user_mention(
                 message.from_user.id,
                 message.from_user.username,
                 message.from_user.first_name
             )
-            winner = random.choice(["challenger", "opponent"])
+
+            winner = random.choice([
+                "challenger",
+                "opponent"
+            ])
+
             if winner == "challenger":
                 result = challenger
             else:
                 result = opponent
+
             await message.reply(
                 f"ДРАКА! {challenger} против {opponent}.\n"
                 f"ПОБЕДИТЕЛЬ — {result}!"
@@ -1074,74 +1289,125 @@ async def main():
 
         if ARROW_START_PATTERN.fullmatch(original_text):
             if message.chat.type not in ("group", "supergroup"):
-                await message.reply("стрелки устраиваем только в группе")
+                await message.reply(
+                    "стрелки устраиваем только в группе"
+                )
                 return
+
             existing_game = get_arrow_game(message.chat.id)
+
             if existing_game:
-                await message.reply("стрелка уже собирается")
+                await message.reply(
+                    "стрелка уже собирается"
+                )
                 return
+
             sent = await message.reply(
                 "СТРЕЛКА\n\n"
                 "чтобы вступить, отправьте цифру 1 или 2 ответом на это сообщение.\n\n"
                 "1 — первая команда.\n\n"
                 "2 — вторая команда."
             )
+
             start_arrow_game(
-                message.chat.id, message.from_user.id, sent.message_id
+                message.chat.id,
+                message.from_user.id,
+                sent.message_id
             )
             return
 
         game = get_arrow_game(message.chat.id)
+
         if game:
-            initiator_id, prompt_message_id, status, confirm_message_id = game
+            (
+                initiator_id,
+                prompt_message_id,
+                status,
+                confirm_message_id
+            ) = game
 
             if status == "registering":
-                if (message.reply_to_message
-                        and message.reply_to_message.from_user
-                        and message.reply_to_message.from_user.id == bot_user_id
-                        and message.reply_to_message.message_id == prompt_message_id
-                        and original_text in ("1", "2")):
+                if (
+                    message.reply_to_message
+                    and message.reply_to_message.from_user
+                    and message.reply_to_message.from_user.id == bot_user_id
+                    and message.reply_to_message.message_id == prompt_message_id
+                    and original_text in ("1", "2")
+                ):
                     team = int(original_text)
-                    add_arrow_member(message.chat.id, message.from_user, team)
-                    await message.reply(f"ты в команде {team}")
+
+                    add_arrow_member(
+                        message.chat.id,
+                        message.from_user,
+                        team
+                    )
+
+                    await message.reply(
+                        f"ты в команде {team}"
+                    )
                     return
 
                 if ARROW_FINISH_PATTERN.fullmatch(original_text):
                     if message.from_user.id != initiator_id:
                         return
-                    team1, team2 = get_arrow_teams(message.chat.id)
+
+                    team1, team2 = get_arrow_teams(
+                        message.chat.id
+                    )
+
                     if len(team1) < 2 or len(team2) < 2:
                         await message.reply(
                             "в каждой команде должно быть хотя бы два человека"
                         )
                         return
+
                     summary = (
                         f"команда 1: {format_arrow_team(team1)}\n\n"
                         f"команда 2: {format_arrow_team(team2)}\n\n"
                         "начинаем?"
                     )
+
                     sent = await message.reply(summary)
-                    set_arrow_confirmation(message.chat.id, sent.message_id)
+
+                    set_arrow_confirmation(
+                        message.chat.id,
+                        sent.message_id
+                    )
                     return
 
             elif status == "confirming":
-                if (message.from_user.id == initiator_id
-                        and message.reply_to_message
-                        and message.reply_to_message.from_user
-                        and message.reply_to_message.from_user.id == bot_user_id
-                        and message.reply_to_message.message_id == confirm_message_id):
-                    answer = original_text.casefold().strip(" .!?\t\n")
+                if (
+                    message.from_user.id == initiator_id
+                    and message.reply_to_message
+                    and message.reply_to_message.from_user
+                    and message.reply_to_message.from_user.id == bot_user_id
+                    and message.reply_to_message.message_id == confirm_message_id
+                ):
+                    answer = original_text.casefold().strip(
+                        " .!?\t\n"
+                    )
+
                     if answer in ("да", "д", "yes", "y"):
-                        team1, team2 = get_arrow_teams(message.chat.id)
+                        team1, team2 = get_arrow_teams(
+                            message.chat.id
+                        )
+
                         winning_team = random.choice([1, 2])
+
                         await message.reply(
                             f"ПОБЕДИЛА КОМАНДА {winning_team}!\n\n"
                             f"команда {3 - winning_team}, отсосите."
                         )
+
                         finish_arrow_game(message.chat.id)
+
                     elif answer in ("нет", "н", "no", "n"):
-                        await message.reply("стрелка отменяется")
+                        await message.reply(
+                            "стрелка отменяется"
+                        )
+
                         finish_arrow_game(message.chat.id)
+
                     return
 
         # =====================================
@@ -1157,7 +1423,6 @@ async def main():
                 amount, unit = mute_match.groups()
 
                 if amount is None:
-                    # Бессрочный мут.
                     await message.reply("молчу")
                     set_mute(message.chat.id)
                 else:
@@ -1173,7 +1438,10 @@ async def main():
                         return
 
                     await message.reply("молчу")
-                    set_mute(message.chat.id, duration)
+                    set_mute(
+                        message.chat.id,
+                        duration
+                    )
 
                 return
 
@@ -1190,7 +1458,6 @@ async def main():
 
         # =====================================
         # 4. РЕЙТИНГ ЗА ДЕНЬ
-        # Работает даже во время мута.
         # =====================================
 
         if RANKING_DAY_PATTERN.fullmatch(original_text):
@@ -1206,7 +1473,6 @@ async def main():
 
         # =====================================
         # 5. РЕЙТИНГ ЗА ВСЁ ВРЕМЯ
-        # Работает даже во время мута.
         # =====================================
 
         if RANKING_ALL_PATTERN.fullmatch(original_text):
@@ -1222,7 +1488,6 @@ async def main():
 
         # =====================================
         # 6. «КТО РАСПИЗДЕЛСЯ»
-        # Работает даже во время мута.
         # =====================================
 
         if DAILY_LEADER_PATTERN.search(original_text):
@@ -1252,7 +1517,6 @@ async def main():
 
         # =====================================
         # 7. ЕСЛИ БОТ В МУТЕ — БОЛЬШЕ НЕ РЕАГИРУЕТ
-        # Подсчёт оскорблений выше уже выполнен.
         # =====================================
 
         if message.chat.type in ("group", "supergroup"):
@@ -1269,7 +1533,11 @@ async def main():
             phrase = say_match.group(1).strip()
 
             if phrase:
-                remember_exact_text(phrase, message.chat.id)
+                remember_exact_text(
+                    phrase,
+                    message.chat.id
+                )
+
                 await message.reply(phrase)
 
             return
@@ -1309,7 +1577,9 @@ async def main():
                 )
                 return
 
-            username = get_mentioned_username(original_text)
+            username = get_mentioned_username(
+                original_text
+            )
 
             if username:
                 await message.answer(
@@ -1323,7 +1593,10 @@ async def main():
         # =====================================
 
         if PIIZDYUK_PATTERN.search(original_text):
-            remember_text(original_text, message.chat.id)
+            remember_text(
+                original_text,
+                message.chat.id
+            )
 
             await message.reply(
                 random.choice(PIIZDYUK_RESPONSES)
@@ -1337,7 +1610,11 @@ async def main():
         insult_response = find_insult(original_text)
 
         if insult_response:
-            remember_text(original_text, message.chat.id)
+            remember_text(
+                original_text,
+                message.chat.id
+            )
+
             await message.reply(insult_response)
             return
 
@@ -1367,19 +1644,27 @@ async def main():
         # =====================================
 
         if original_text:
-            memory = get_random_memory(message.chat.id)
-            remember_text(original_text, message.chat.id)
+            memory = get_random_memory(
+                message.chat.id
+            )
+
+            remember_text(
+                original_text,
+                message.chat.id
+            )
 
             if memory and random.random() < MEMORY_CHANCE:
                 sent = await message.answer(memory)
+
                 remember_memory_message(
-                    message.chat.id, sent.message_id, memory
+                    message.chat.id,
+                    sent.message_id,
+                    memory
                 )
                 return
 
         # =====================================
         # 15. ХУЕНИМЫ — ОТВЕТОМ
-        # Шанс по настройке текущего чата.
         # =====================================
 
         if not original_text:
@@ -1400,7 +1685,9 @@ async def main():
         if len(clean_text) < 4:
             return
 
-        if random.random() >= get_huenim_chance(message.chat.id):
+        if random.random() >= get_huenim_chance(
+            message.chat.id
+        ):
             return
 
         response = make_huenim(clean_text)
