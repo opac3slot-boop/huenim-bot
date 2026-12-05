@@ -23,14 +23,16 @@ DEFAULT_CHANCE = 1
 FONT_REGULAR = BASE_DIR / "DejaVuSans.ttf"
 FONT_BOLD = BASE_DIR / "DejaVuSans-Bold.ttf"
 
+# Размеры макета
+CANVAS_SIZE = 1200
+BORDER = 20
+
 
 # =========================
 # БАЗА ДАННЫХ
 # =========================
 
 def init_demotivator_database(db_name=DB_DEFAULT):
-    """Добавляет таблицы демотиватора, не затрагивая старую память."""
-
     Path(db_name).parent.mkdir(parents=True, exist_ok=True)
 
     with sqlite3.connect(db_name) as con:
@@ -89,8 +91,6 @@ def set_demotivator_chance(chat_id, percent, db_name=DB_DEFAULT):
 # =========================
 
 async def archive_photo(message, bot, db_name=DB_DEFAULT):
-    """Сохраняет фотографию отдельно для каждого чата."""
-
     if not message.photo:
         return False
 
@@ -146,8 +146,6 @@ async def archive_photo(message, bot, db_name=DB_DEFAULT):
 # =========================
 
 def load_font(size, bold=False):
-    """Загружает шрифты из корня репозитория."""
-
     font_path = FONT_BOLD if bold else FONT_REGULAR
 
     if not font_path.is_file():
@@ -156,10 +154,7 @@ def load_font(size, bold=False):
         )
 
     try:
-        return ImageFont.truetype(
-            str(font_path),
-            size
-        )
+        return ImageFont.truetype(str(font_path), size)
     except OSError as error:
         raise RuntimeError(
             f"Не удалось загрузить шрифт: {error}"
@@ -171,8 +166,6 @@ def load_font(size, bold=False):
 # =========================
 
 def wrap_text(draw, text, font, max_width):
-    """Переносит текст по словам и при необходимости по буквам."""
-
     words = str(text).split()
 
     if not words:
@@ -229,8 +222,6 @@ def prepare_text(
     max_width,
     max_lines
 ):
-    """Подбирает размер шрифта под длину фразы."""
-
     for size in range(base_size, min_size - 1, -2):
         font = load_font(size, bold=bold)
 
@@ -255,8 +246,6 @@ def prepare_text(
 
 
 def calculate_text_height(draw, lines, font, spacing):
-    """Вычисляет высоту блока текста."""
-
     total = 0
 
     for line in lines:
@@ -280,8 +269,6 @@ def draw_centered_lines(
     fill="white",
     spacing=8
 ):
-    """Рисует каждую строку строго по центру."""
-
     for line in lines:
         bounds = draw.textbbox(
             (0, 0),
@@ -315,18 +302,8 @@ def draw_centered_lines(
 # =========================
 
 def create_demotivator(chat_id, db_name=DB_DEFAULT):
-    """
-    Создаёт квадратный демотиватор 1:1.
 
-    Фотография растягивается под размер области:
-    - не обрезается;
-    - заполняет область целиком;
-    - может немного менять пропорции.
-
-    Текст берётся исключительно из памяти текущего чата.
-    """
-
-    # Получаем память и фотографии только текущего чата.
+    # Получаем память и фотографии текущего чата.
 
     with sqlite3.connect(db_name) as con:
         memories = [
@@ -372,25 +349,8 @@ def create_demotivator(chat_id, db_name=DB_DEFAULT):
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    # =========================
-    # РАЗМЕРЫ МАКЕТА
-    # =========================
-
-    width = 1200
-    height = 1200
-
-    # Текстовые поля.
-    text_side = 50
-    max_text_width = width - text_side * 2
-
-    # Отступы в чёрной области.
-    text_top_padding = 24
-    text_bottom_padding = 24
-    text_gap = 16
-
-    # Минимальная и максимальная высота области текста.
-    min_text_area = 230
-    max_text_area = 500
+    width = CANVAS_SIZE
+    height = CANVAS_SIZE
 
     # =========================
     # ПОДГОТОВКА ФОТОГРАФИИ
@@ -399,10 +359,7 @@ def create_demotivator(chat_id, db_name=DB_DEFAULT):
     try:
         with Image.open(photo_path) as source:
             source = ImageOps.exif_transpose(source)
-            source = source.convert("RGB")
-
-            # Пока не меняем размер фотографии.
-            photo_original = source.copy()
+            photo_original = source.convert("RGB")
 
     except Exception as error:
         return None, f"не удалось открыть фотографию: {error}"
@@ -411,13 +368,11 @@ def create_demotivator(chat_id, db_name=DB_DEFAULT):
     # ПОДГОТОВКА ТЕКСТА
     # =========================
 
-    scratch = Image.new(
-        "RGB",
-        (width, height),
-        "black"
-    )
-
+    scratch = Image.new("RGB", (width, height), "black")
     scratch_draw = ImageDraw.Draw(scratch)
+
+    text_side = 70
+    max_text_width = width - text_side * 2
 
     try:
         title_font, title_lines = prepare_text(
@@ -444,11 +399,18 @@ def create_demotivator(chat_id, db_name=DB_DEFAULT):
         return None, f"проблема со шрифтом: {error}"
 
     # =========================
-    # РАСЧЁТ ВЫСОТЫ ТЕКСТА
+    # РАСЧЁТ ТЕКСТОВОЙ ОБЛАСТИ
     # =========================
 
     title_spacing = 8
     subtitle_spacing = 7
+    text_gap = 16
+
+    text_top_padding = 20
+    text_bottom_padding = 20
+
+    min_text_area = 230
+    max_text_area = 500
 
     title_height = calculate_text_height(
         scratch_draw,
@@ -477,7 +439,9 @@ def create_demotivator(chat_id, db_name=DB_DEFAULT):
         + text_bottom_padding
     )
 
-    # Если текста слишком много, постепенно уменьшаем шрифты.
+    # При длинных фразах уменьшаем шрифты,
+    # чтобы текст помещался в нижнюю область.
+
     while text_area_height > max_text_area:
 
         changed = False
@@ -542,24 +506,36 @@ def create_demotivator(chat_id, db_name=DB_DEFAULT):
         if not changed:
             break
 
-    # Не даём текстовой области выйти за пределы квадрата.
     text_area_height = min(
         text_area_height,
         max_text_area
     )
 
-    # Область фотографии занимает всё оставшееся место.
-    image_height = height - text_area_height
+    # =========================
+    # РАЗМЕРЫ ФОТОГРАФИИ
+    # =========================
 
-    # =========================
-    # ПОДГОНКА ФОТОГРАФИИ
-    # =========================
+    # Рамка остаётся со всех сторон.
+    photo_x = BORDER
+    photo_y = BORDER
+
+    photo_width = width - BORDER * 2
+
+    # Снизу оставляем место под текст и внешнюю рамку.
+    photo_height = (
+        height
+        - BORDER * 2
+        - text_area_height
+    )
+
+    if photo_height <= 0:
+        return None, "недостаточно места для фотографии и текста"
 
     try:
-        # Здесь фотография растягивается ровно под размеры области.
-        # Ничего не обрезается, чёрных полей не остаётся.
+        # Растягиваем фото точно под внутреннюю область.
+        # Обрезки нет, чёрные поля не появляются.
         photo = photo_original.resize(
-            (width, image_height),
+            (photo_width, photo_height),
             Image.Resampling.LANCZOS
         )
 
@@ -567,7 +543,7 @@ def create_demotivator(chat_id, db_name=DB_DEFAULT):
         return None, f"не удалось изменить размер фотографии: {error}"
 
     # =========================
-    # СОЗДАНИЕ КВАДРАТА
+    # СОЗДАНИЕ МАКЕТА
     # =========================
 
     canvas = Image.new(
@@ -576,10 +552,11 @@ def create_demotivator(chat_id, db_name=DB_DEFAULT):
         "black"
     )
 
-    # Фотография занимает всю верхнюю часть изображения.
+    # Фото не касается краёв:
+    # вокруг него остаётся чёрная рамка 20 пикселей.
     canvas.paste(
         photo,
-        (0, 0)
+        (photo_x, photo_y)
     )
 
     draw = ImageDraw.Draw(canvas)
@@ -588,10 +565,10 @@ def create_demotivator(chat_id, db_name=DB_DEFAULT):
     # РАЗМЕЩЕНИЕ ТЕКСТА
     # =========================
 
-    text_start = image_height
+    text_start = photo_y + photo_height
 
-    # Центрируем весь текстовый блок по вертикали
-    # внутри чёрной полосы.
+    # Весь текстовый блок центрируется
+    # в оставшейся чёрной области.
     start_y = (
         text_start
         + (text_area_height - content_height) / 2
