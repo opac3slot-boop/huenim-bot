@@ -1,3 +1,4 @@
+
 import hashlib
 import os
 import random
@@ -7,11 +8,20 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 
+# =========================
+# НАСТРОЙКИ
+# =========================
+
+BASE_DIR = Path(__file__).resolve().parent
+
 DB_DEFAULT = os.path.join("data", "memory.db")
-IMAGE_DIR = Path("data") / "chat_images"
-OUTPUT_DIR = Path("data") / "demotivators"
+IMAGE_DIR = BASE_DIR / "data" / "chat_images"
+OUTPUT_DIR = BASE_DIR / "data" / "demotivators"
 
 DEFAULT_CHANCE = 1
+
+FONT_REGULAR = BASE_DIR / "DejaVuSans.ttf"
+FONT_BOLD = BASE_DIR / "DejaVuSans-Bold.ttf"
 
 
 # =========================
@@ -136,39 +146,24 @@ async def archive_photo(message, bot, db_name=DB_DEFAULT):
 # =========================
 
 def load_font(size, bold=False):
-    """
-    Загружает шрифт с поддержкой кириллицы.
-    Не использует крошечный стандартный шрифт Pillow.
-    """
+    """Загружает шрифты из корня репозитория."""
 
-    if bold:
-        candidates = [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-            "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
-            "/usr/local/share/fonts/DejaVuSans-Bold.ttf",
-        ]
-    else:
-        candidates = [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
-            "/usr/local/share/fonts/DejaVuSans.ttf",
-        ]
+    font_path = FONT_BOLD if bold else FONT_REGULAR
 
-    for path in candidates:
-        if os.path.isfile(path):
-            try:
-                return ImageFont.truetype(path, size)
-            except OSError:
-                continue
+    if not font_path.is_file():
+        raise RuntimeError(
+            f"Не найден файл шрифта: {font_path}"
+        )
 
-    raise RuntimeError(
-        "Не найден шрифт с поддержкой кириллицы. "
-        "На сервере нужен DejaVu Sans, Noto Sans или Liberation Sans."
-    )
+    try:
+        return ImageFont.truetype(
+            str(font_path),
+            size
+        )
+    except OSError as error:
+        raise RuntimeError(
+            f"Не удалось загрузить шрифт: {error}"
+        )
 
 
 # =========================
@@ -176,7 +171,7 @@ def load_font(size, bold=False):
 # =========================
 
 def wrap_text(draw, text, font, max_width):
-    """Переносит текст по словам, а слишком длинные слова — по буквам."""
+    """Переносит текст по словам и при необходимости по буквам."""
 
     words = str(text).split()
 
@@ -198,8 +193,6 @@ def wrap_text(draw, text, font, max_width):
             lines.append(current)
             current = ""
 
-        # Если одно слово шире всей строки,
-        # разбиваем его на части.
         if draw.textlength(word, font=font) > max_width:
             part = ""
 
@@ -228,8 +221,16 @@ def wrap_text(draw, text, font, max_width):
     return lines
 
 
-def prepare_text(draw, text, base_size, min_size, bold, max_width, max_lines):
-    """Подбирает размер шрифта и переносы для текста."""
+def prepare_text(
+    draw,
+    text,
+    base_size,
+    min_size,
+    bold,
+    max_width,
+    max_lines
+):
+    """Подбирает размер шрифта под длину фразы."""
 
     for size in range(base_size, min_size - 1, -2):
         font = load_font(size, bold=bold)
@@ -263,7 +264,7 @@ def draw_centered_lines(
     fill="white",
     spacing=12
 ):
-    """Рисует каждую строку отдельно и строго по центру."""
+    """Рисует каждую строку строго по центру."""
 
     for line in lines:
         bounds = draw.textbbox(
@@ -275,7 +276,11 @@ def draw_centered_lines(
         text_width = bounds[2] - bounds[0]
         text_height = bounds[3] - bounds[1]
 
-        x = (canvas_width - text_width) / 2 - bounds[0]
+        x = (
+            (canvas_width - text_width) / 2
+            - bounds[0]
+        )
+
         text_y = y - bounds[1]
 
         draw.text(
@@ -296,8 +301,8 @@ def draw_centered_lines(
 
 def create_demotivator(chat_id, db_name=DB_DEFAULT):
     """
-    Берёт фотографию и две разные фразы
-    исключительно из памяти конкретного чата.
+    Выбирает фотографию и две разные фразы
+    исключительно из памяти текущего чата.
     """
 
     with sqlite3.connect(db_name) as con:
@@ -322,14 +327,12 @@ def create_demotivator(chat_id, db_name=DB_DEFAULT):
             """, (chat_id,)).fetchall()
         ]
 
-    # Убираем повторяющиеся фразы.
     memories = list(dict.fromkeys(
         text.strip()
         for text in memories
         if text and text.strip()
     ))
 
-    # Оставляем только существующие фотографии.
     photos = [
         path
         for path in photos
@@ -383,7 +386,7 @@ def create_demotivator(chat_id, db_name=DB_DEFAULT):
                 Image.Resampling.LANCZOS
             )
 
-            # Слегка сжимаем фотографию по вертикали.
+            # Вертикальное сжатие на 12%, без обрезки.
             compressed_height = max(
                 1,
                 round(proportional_height * 0.88)
@@ -405,7 +408,6 @@ def create_demotivator(chat_id, db_name=DB_DEFAULT):
     scratch_draw = ImageDraw.Draw(scratch)
 
     try:
-        # Заголовок — крупнее и жирнее.
         title_font, title_lines = prepare_text(
             scratch_draw,
             title,
@@ -416,7 +418,6 @@ def create_demotivator(chat_id, db_name=DB_DEFAULT):
             max_lines=4
         )
 
-        # Подпись — меньше заголовка, но хорошо читается.
         subtitle_font, subtitle_lines = prepare_text(
             scratch_draw,
             subtitle,
@@ -489,7 +490,7 @@ def create_demotivator(chat_id, db_name=DB_DEFAULT):
 
     y = top + compressed_height + image_gap
 
-    # Заголовок по центру.
+    # Заголовок.
     y = draw_centered_lines(
         draw,
         title_lines,
@@ -502,7 +503,7 @@ def create_demotivator(chat_id, db_name=DB_DEFAULT):
 
     y += text_gap
 
-    # Подпись по центру.
+    # Подпись.
     draw_centered_lines(
         draw,
         subtitle_lines,
