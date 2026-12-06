@@ -32,7 +32,7 @@ BORDER = 34
 PHOTO_OUTLINE = 2
 
 # Чёрный промежуток между фотографией и белой рамкой
-PHOTO_BLACK_GAP = 2
+PHOTO_BLACK_GAP = 6
 
 # Расстояние между фотографией и текстом
 PHOTO_TEXT_GAP = 12
