@@ -26,10 +26,13 @@ FONT_BOLD = BASE_DIR / "DejaVuSans-Bold.ttf"
 CANVAS_SIZE = 1200
 
 # Внешняя чёрная рамка
-BORDER = 28
+BORDER = 34
 
 # Белая обводка фотографии
 PHOTO_OUTLINE = 2
+
+# Чёрный промежуток между фотографией и белой рамкой
+PHOTO_BLACK_GAP = 2
 
 # Расстояние между фотографией и текстом
 PHOTO_TEXT_GAP = 12
@@ -556,19 +559,16 @@ def create_demotivator(chat_id, db_name=DB_DEFAULT):
     # РАЗМЕРЫ ФОТОГРАФИИ
     # =========================
 
-    # Внутренние размеры белой рамки
-    # и самой фотографии.
-
     photo_width = (
         width
         - BORDER * 2
-        - PHOTO_OUTLINE * 2
+        - (PHOTO_OUTLINE + PHOTO_BLACK_GAP) * 2
     )
 
     photo_height = (
         height
         - BORDER * 2
-        - PHOTO_OUTLINE * 2
+        - (PHOTO_OUTLINE + PHOTO_BLACK_GAP) * 2
         - PHOTO_TEXT_GAP
         - text_area_height
     )
@@ -600,16 +600,27 @@ def create_demotivator(chat_id, db_name=DB_DEFAULT):
 
     draw = ImageDraw.Draw(canvas)
 
-    # Координаты белой рамки.
+    # =========================
+    # РАМКИ И ФОТОГРАФИЯ
+    # =========================
 
+    # Координаты белой рамки.
     outline_x = BORDER
     outline_y = BORDER
 
-    outline_width = photo_width + PHOTO_OUTLINE * 2
-    outline_height = photo_height + PHOTO_OUTLINE * 2
+    outline_width = (
+        photo_width
+        + PHOTO_BLACK_GAP * 2
+        + PHOTO_OUTLINE * 2
+    )
 
-    # Белая обводка фотографии.
+    outline_height = (
+        photo_height
+        + PHOTO_BLACK_GAP * 2
+        + PHOTO_OUTLINE * 2
+    )
 
+    # Белая обводка.
     draw.rectangle(
         (
             outline_x,
@@ -621,14 +632,23 @@ def create_demotivator(chat_id, db_name=DB_DEFAULT):
         width=PHOTO_OUTLINE
     )
 
-    # Фотография внутри белой обводки.
+    # Чёрный промежуток между фотографией и белой рамкой.
+    photo_x = (
+        BORDER
+        + PHOTO_OUTLINE
+        + PHOTO_BLACK_GAP
+    )
 
+    photo_y = (
+        BORDER
+        + PHOTO_OUTLINE
+        + PHOTO_BLACK_GAP
+    )
+
+    # Вставляем фотографию.
     canvas.paste(
         photo,
-        (
-            BORDER + PHOTO_OUTLINE,
-            BORDER + PHOTO_OUTLINE
-        )
+        (photo_x, photo_y)
     )
 
     draw = ImageDraw.Draw(canvas)
