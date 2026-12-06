@@ -1,3 +1,4 @@
+
 import asyncio
 import os
 import random
@@ -15,6 +16,7 @@ from demotivator import (
     get_demotivator_chance,
     set_demotivator_chance,
     create_demotivator,
+    get_photo_archive_stats,
 )
 
 
@@ -753,6 +755,14 @@ DEMOTIVATOR_COMMAND_PATTERN = re.compile(
     re.IGNORECASE
 )
 
+# Команда проверки архива фотографий:
+# пиздюк архив фото
+
+PHOTO_ARCHIVE_PATTERN = re.compile(
+    r"^\s*п(?:и|е)здюк\s+архив\s+фото\s*[.!?]*\s*$",
+    re.IGNORECASE
+)
+
 
 def parse_mute_duration(amount, unit):
     amount = int(amount)
@@ -1093,6 +1103,43 @@ async def main():
                     await message.reply(
                         f"вероятность хуенимов теперь {percent}%"
                     )
+
+            return
+
+        # =====================================
+        # ПРОВЕРКА АРХИВА ФОТОГРАФИЙ
+        # =====================================
+
+        if PHOTO_ARCHIVE_PATTERN.fullmatch(original_text):
+            try:
+                total, found, missing = get_photo_archive_stats(
+                    message.chat.id,
+                    DB_NAME
+                )
+
+                if missing == 0:
+                    status = "Архив в порядке."
+                else:
+                    status = "ВНИМАНИЕ: часть архива отсутствует!"
+
+                await message.reply(
+                    "АРХИВ ФОТОГРАФИЙ\n\n"
+                    f"Всего записей в базе: {total}\n"
+                    f"Файлов на диске: {found}\n"
+                    f"Отсутствуют файлы: {missing}\n\n"
+                    f"{status}"
+                )
+
+            except Exception as error:
+                print(
+                    f"Ошибка проверки архива фотографий "
+                    f"в чате {message.chat.id}: {error}"
+                )
+
+                await message.reply(
+                    "не получилось проверить архив фотографий. "
+                    "Подробности ошибки записаны в журнал бота."
+                )
 
             return
 
