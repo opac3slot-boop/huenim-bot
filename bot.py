@@ -1,4 +1,3 @@
-
 import asyncio
 import os
 import random
@@ -17,6 +16,9 @@ from demotivator import (
     set_demotivator_chance,
     create_demotivator,
     get_photo_archive_stats,
+    register_demotivator_message,
+    discard_pending_demotivator,
+    delete_demotivator_source,
 )
 
 
@@ -763,6 +765,15 @@ PHOTO_ARCHIVE_PATTERN = re.compile(
     re.IGNORECASE
 )
 
+# Удаление исходного фото демотиватора:
+# пиздюк удали фото
+# Команда должна быть отправлена ответом на демотиватор бота.
+
+DELETE_PHOTO_PATTERN = re.compile(
+    r"^\s*п(?:и|е)здюк\s+удали\s+фото\s*[.!?]*\s*$",
+    re.IGNORECASE
+)
+
 
 def parse_mute_duration(amount, unit):
     amount = int(amount)
@@ -948,6 +959,9 @@ def format_arrow_team(team):
 async def send_demotivator(message: Message, automatic=False):
     """
     Создаёт и отправляет демотиватор.
+    После успешной отправки связывает сообщение Telegram
+    с исходной фотографией в архиве.
+
     При автоматическом запуске отсутствие фото или памяти
     не сопровождается сообщением об ошибке.
     """
@@ -968,7 +982,24 @@ async def send_demotivator(message: Message, automatic=False):
             return
 
         photo = FSInputFile(path)
-        await message.answer_photo(photo)
+
+        # Сохраняем именно отправленное сообщение бота.
+        sent = await message.answer_photo(photo)
+
+        # Привязываем его к исходной фотографии.
+        registered = register_demotivator_message(
+            message.chat.id,
+            sent.message_id,
+            path,
+            DB_NAME
+        )
+
+        if not registered:
+            print(
+                f"Не удалось сохранить связь демотиватора "
+                f"с исходным фото: чат {message.chat.id}, "
+                f"сообщение {sent.message_id}"
+            )
 
     except Exception as error:
         print(
@@ -983,11 +1014,21 @@ async def send_demotivator(message: Message, automatic=False):
             )
 
     finally:
-        if path and os.path.isfile(path):
+        # Если отправка не удалась или связь не была создана,
+        # удаляем только временную запись для этого файла.
+        if path:
             try:
-                os.remove(path)
-            except OSError:
-                pass
+                discard_pending_demotivator(path, DB_NAME)
+            except Exception as error:
+                print(
+                    f"Ошибка очистки временной связи демотиватора: {error}"
+                )
+
+            if os.path.isfile(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
 
 # =========================
@@ -1040,6 +1081,71 @@ async def main():
         ).strip()
 
         # =====================================
+        # УДАЛЕНИЕ ИСХОДНОГО ФОТО ДЕМОТИВАТОРА
+        # Команда отправляется ответом на демотиватор.
+        # =====================================
+
+        if DELETE_PHOTO_PATTERN.fullmatch(original_text):
+            replied = message.reply_to_message
+
+            if (
+                not replied
+                or not replied.from_user
+                or replied.from_user.id != bot_user_id
+                or not replied.photo
+            ):
+                await message.reply(
+                    "ответь командой на демотиватор, который отправил я. "
+                    "Исходное фото можно удалить только таким способом."
+                )
+                return
+
+            result = delete_demotivator_source(
+                message.chat.id,
+                replied.message_id,
+                DB_NAME
+            )
+
+            if result == "deleted":
+                await message.reply(
+                    "исходное фото удалено из архива. "
+                    "Сам демотиватор остался в чате."
+                )
+
+            elif result == "not_found":
+                await message.reply(
+                    "не нашёл связь с исходным фото. "
+                    "Возможно, этот демотиватор был создан до обновления. "
+                    "Ничего не удалил."
+                )
+
+            elif result == "missing_file":
+                await message.reply(
+                    "файл исходного фото уже отсутствует в архиве. "
+                    "Запись в базе не удалял."
+                )
+
+            elif result == "unsafe_path":
+                await message.reply(
+                    "не удалось безопасно определить расположение фото. "
+                    "Ничего не удалил."
+                )
+
+            elif result == "shared_path":
+                await message.reply(
+                    "этот файл используется другой записью архива. "
+                    "Чтобы не затронуть другие данные, ничего не удалил."
+                )
+
+            else:
+                await message.reply(
+                    "не получилось безопасно удалить исходное фото. "
+                    "Ничего больше не изменял."
+                )
+
+            return
+
+        # =====================================
         # АВТОМАТИЧЕСКИЙ ДЕМОТИВАТОР
         # Вероятность отдельно для каждого чата.
         # По умолчанию — 1%.
@@ -1050,8 +1156,13 @@ async def main():
                 DEMOTIVATOR_COMMAND_PATTERN.fullmatch(original_text)
             )
 
+            is_delete_photo_command = bool(
+                DELETE_PHOTO_PATTERN.fullmatch(original_text)
+            )
+
             if (
                 not is_demotivator_command
+                and not is_delete_photo_command
                 and not is_muted(message.chat.id)
                 and random.random() < (
                     get_demotivator_chance(message.chat.id) / 100
@@ -1138,7 +1249,7 @@ async def main():
 
                 await message.reply(
                     "не получилось проверить архив фотографий. "
-                    "Подробности ошибки записаны в журнал бота."
+                    "Подробности ошибки записаны в журнале бота."
                 )
 
             return
