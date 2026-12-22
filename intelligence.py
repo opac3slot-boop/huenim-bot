@@ -1,7 +1,8 @@
 
-import os
 import re
 import sqlite3
+import random
+
 from pathlib import Path
 from itertools import combinations
 from datetime import datetime, timezone
@@ -10,10 +11,10 @@ from datetime import datetime, timezone
 BASE_DIR = Path(__file__).resolve().parent
 DB_DEFAULT = BASE_DIR / "data" / "memory.db"
 
-# За один запуск анализируем не больше 100 записей.
 DEFAULT_BATCH_SIZE = 100
+MAX_MESSAGE_LENGTH = 1000
+MAX_ASSOCIATION_WORDS = 30
 
-# Служебные слова не учитываем при подсчёте слов и связей.
 STOP_WORDS = {
     "а", "без", "более", "бы", "был", "была", "были", "было",
     "быть", "в", "вам", "вас", "весь", "во", "вот", "все",
@@ -32,11 +33,11 @@ STOP_WORDS = {
 }
 
 
+# =====================================================
+# ПОДКЛЮЧЕНИЕ К БАЗЕ
+# =====================================================
+
 def _connect(db_name=DB_DEFAULT):
-    """
-    Подключается только к уже существующей базе.
-    Если файл базы не найден, новый пустой файл не создаётся.
-    """
     db_path = Path(db_name)
 
     if not db_path.is_absolute():
@@ -52,31 +53,29 @@ def _connect(db_name=DB_DEFAULT):
     return conn
 
 
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
+
 def _ensure_source_table(conn):
-    """
-    Проверяет структуру старой таблицы.
-    Ничего в ней не создаёт и не изменяет.
-    """
     rows = conn.execute(
         "PRAGMA table_info(chat_memories)"
     ).fetchall()
 
     columns = {row[1] for row in rows}
 
-    required = {"id", "chat_id", "text"}
-
-    if not required.issubset(columns):
+    if not {"id", "chat_id", "text"}.issubset(columns):
         raise RuntimeError(
             "Таблица chat_memories отсутствует "
             "или имеет неожиданную структуру."
         )
 
 
+# =====================================================
+# СОЗДАНИЕ ТАБЛИЦ ИНТЕЛЛЕКТА
+# =====================================================
+
 def init_intelligence_database(db_name=DB_DEFAULT):
-    """
-    Создаёт только новые таблицы интеллекта.
-    Старые таблицы и записи не изменяются.
-    """
     conn = _connect(db_name)
 
     try:
@@ -88,7 +87,8 @@ def init_intelligence_database(db_name=DB_DEFAULT):
                 last_memory_id INTEGER NOT NULL DEFAULT 0,
                 processed_count INTEGER NOT NULL DEFAULT 0,
                 is_complete INTEGER NOT NULL DEFAULT 0,
-                updated_at TEXT
+                updated_at TEXT,
+                max_memory_id INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS intelligence_words (
@@ -113,6 +113,30 @@ def init_intelligence_database(db_name=DB_DEFAULT):
                 PRIMARY KEY (chat_id, word_a, word_b)
             );
 
+            CREATE TABLE IF NOT EXISTS intelligence_settings (
+                chat_id INTEGER PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                activity INTEGER NOT NULL DEFAULT 10
+            );
+
+            CREATE TABLE IF NOT EXISTS intelligence_messages (
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                username TEXT,
+                first_name TEXT,
+                reply_to_message_id INTEGER,
+                text TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (chat_id, message_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS intelligence_generation (
+                chat_id INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS
                 idx_intelligence_words_frequency
             ON intelligence_words(chat_id, frequency);
@@ -124,7 +148,25 @@ def init_intelligence_database(db_name=DB_DEFAULT):
             CREATE INDEX IF NOT EXISTS
                 idx_intelligence_associations_frequency
             ON intelligence_associations(chat_id, frequency);
+
+            CREATE INDEX IF NOT EXISTS
+                idx_intelligence_messages_time
+            ON intelligence_messages(chat_id, created_at);
         """)
+
+        # Совместимость с таблицей, созданной предыдущей версией.
+        columns = {
+            row[1]
+            for row in conn.execute(
+                "PRAGMA table_info(intelligence_progress)"
+            ).fetchall()
+        }
+
+        if "max_memory_id" not in columns:
+            conn.execute("""
+                ALTER TABLE intelligence_progress
+                ADD COLUMN max_memory_id INTEGER NOT NULL DEFAULT 0
+            """)
 
         conn.commit()
 
@@ -132,32 +174,23 @@ def init_intelligence_database(db_name=DB_DEFAULT):
         conn.close()
 
 
+# =====================================================
+# ОБРАБОТКА ТЕКСТА
+# =====================================================
+
 def _extract_words(text):
-    """
-    Извлекает русские и английские слова.
-    Приводит их к нижнему регистру.
-    """
     if not text:
         return []
 
-    words = re.findall(
+    return re.findall(
         r"[а-яёa-z]{2,}",
         text.lower()
     )
 
-    return words
-
 
 def _learn_text(conn, chat_id, text):
-    """
-    Извлекает слова, устойчивые сочетания
-    и связи между словами из одного сообщения.
-    """
     words = _extract_words(text)
 
-    # В старой памяти отдельные слова могли
-    # сохраняться как самостоятельные записи.
-    # Не учитываем такие записи, чтобы не завышать частоты.
     if len(words) < 2:
         return
 
@@ -166,7 +199,6 @@ def _learn_text(conn, chat_id, text):
         if word not in STOP_WORDS
     ]
 
-    # Считаем частоту слов.
     for word in useful_words:
         conn.execute("""
             INSERT INTO intelligence_words
@@ -176,15 +208,13 @@ def _learn_text(conn, chat_id, text):
             DO UPDATE SET frequency = frequency + 1
         """, (chat_id, word))
 
-    # Собираем соседние сочетания из двух и трёх слов.
-    # Сочетания с одними служебными словами пропускаем.
     for size in (2, 3):
         for index in range(len(words) - size + 1):
             phrase_words = words[index:index + size]
 
             useful_count = sum(
-                1 for word in phrase_words
-                if word not in STOP_WORDS
+                word not in STOP_WORDS
+                for word in phrase_words
             )
 
             if useful_count < 2:
@@ -200,9 +230,9 @@ def _learn_text(conn, chat_id, text):
                 DO UPDATE SET frequency = frequency + 1
             """, (chat_id, phrase))
 
-    # Связи считаем между уникальными значимыми словами
-    # внутри одного сообщения.
-    unique_words = sorted(set(useful_words))[:30]
+    unique_words = sorted(set(useful_words))[
+        :MAX_ASSOCIATION_WORDS
+    ]
 
     for word_a, word_b in combinations(unique_words, 2):
         conn.execute("""
@@ -214,25 +244,40 @@ def _learn_text(conn, chat_id, text):
         """, (chat_id, word_a, word_b))
 
 
+# =====================================================
+# ИСТОРИЧЕСКОЕ ОБУЧЕНИЕ
+# =====================================================
+
 def start_historical_training(chat_id, db_name=DB_DEFAULT):
-    """
-    Подготавливает обучение на старой памяти.
-    Уже накопленный прогресс не сбрасывает.
-    """
     init_intelligence_database(db_name)
 
     conn = _connect(db_name)
 
     try:
+        max_id = conn.execute("""
+            SELECT COALESCE(MAX(id), 0)
+            FROM chat_memories
+            WHERE chat_id = ?
+        """, (chat_id,)).fetchone()[0]
+
         conn.execute("""
             INSERT OR IGNORE INTO intelligence_progress
                 (chat_id, last_memory_id, processed_count,
-                 is_complete, updated_at)
-            VALUES (?, 0, 0, 0, ?)
-        """, (
-            chat_id,
-            datetime.now(timezone.utc).isoformat()
-        ))
+                 is_complete, updated_at, max_memory_id)
+            VALUES (?, 0, 0, 0, ?, ?)
+        """, (chat_id, _now(), max_id))
+
+        # Если запись была создана старой версией модуля,
+        # устанавливаем границу исторической выборки.
+        conn.execute("""
+            UPDATE intelligence_progress
+            SET max_memory_id = ?
+            WHERE chat_id = ?
+              AND max_memory_id = 0
+              AND last_memory_id = 0
+              AND processed_count = 0
+              AND is_complete = 0
+        """, (max_id, chat_id))
 
         conn.commit()
 
@@ -247,53 +292,45 @@ def process_training_batch(
     db_name=DB_DEFAULT,
     batch_size=DEFAULT_BATCH_SIZE
 ):
-    """
-    Обрабатывает одну порцию старой памяти.
-    Повторно обработанные записи не учитываются.
-    """
     if batch_size < 1:
-        raise ValueError("Размер порции должен быть больше нуля.")
+        raise ValueError(
+            "Размер порции должен быть больше нуля."
+        )
 
     init_intelligence_database(db_name)
-
     conn = _connect(db_name)
 
     try:
         progress = conn.execute("""
-            SELECT last_memory_id, is_complete
+            SELECT last_memory_id, is_complete, max_memory_id
             FROM intelligence_progress
             WHERE chat_id = ?
         """, (chat_id,)).fetchone()
 
         if progress is None:
-            conn.execute("""
-                INSERT INTO intelligence_progress
-                    (chat_id, last_memory_id, processed_count,
-                     is_complete, updated_at)
-                VALUES (?, 0, 0, 0, ?)
-            """, (
-                chat_id,
-                datetime.now(timezone.utc).isoformat()
-            ))
-            last_id = 0
-        else:
-            last_id, is_complete = progress
+            conn.close()
+            start_historical_training(chat_id, db_name)
+            return process_training_batch(
+                chat_id, db_name, batch_size
+            )
 
-            if is_complete:
-                return get_training_status(
-                    chat_id, db_name
-                )
+        last_id, complete, max_id = progress
+
+        if complete:
+            return get_training_status(chat_id, db_name)
 
         rows = conn.execute("""
             SELECT id, text
             FROM chat_memories
             WHERE chat_id = ?
               AND id > ?
+              AND id <= ?
             ORDER BY id
             LIMIT ?
         """, (
             chat_id,
             last_id,
+            max_id,
             batch_size
         )).fetchall()
 
@@ -303,42 +340,30 @@ def process_training_batch(
                 SET is_complete = 1,
                     updated_at = ?
                 WHERE chat_id = ?
+            """, (_now(), chat_id))
+
+            conn.commit()
+
+        else:
+            for memory_id, text in rows:
+                _learn_text(conn, chat_id, text)
+
+            conn.execute("""
+                UPDATE intelligence_progress
+                SET last_memory_id = ?,
+                    processed_count = processed_count + ?,
+                    is_complete = ?,
+                    updated_at = ?
+                WHERE chat_id = ?
             """, (
-                datetime.now(timezone.utc).isoformat(),
+                rows[-1][0],
+                len(rows),
+                int(len(rows) < batch_size),
+                _now(),
                 chat_id
             ))
 
             conn.commit()
-
-            return get_training_status(
-                chat_id, db_name
-            )
-
-        for memory_id, text in rows:
-            _learn_text(conn, chat_id, text)
-
-        new_last_id = rows[-1][0]
-
-        # Если получено меньше записей, чем размер порции,
-        # значит на данный момент старая память закончилась.
-        is_complete = int(len(rows) < batch_size)
-
-        conn.execute("""
-            UPDATE intelligence_progress
-            SET last_memory_id = ?,
-                processed_count = processed_count + ?,
-                is_complete = ?,
-                updated_at = ?
-            WHERE chat_id = ?
-        """, (
-            new_last_id,
-            len(rows),
-            is_complete,
-            datetime.now(timezone.utc).isoformat(),
-            chat_id
-        ))
-
-        conn.commit()
 
     except Exception:
         conn.rollback()
@@ -351,16 +376,12 @@ def process_training_batch(
 
 
 def get_training_status(chat_id, db_name=DB_DEFAULT):
-    """
-    Возвращает состояние исторического обучения
-    и количество собранных данных.
-    """
     conn = _connect(db_name)
 
     try:
         progress = conn.execute("""
             SELECT last_memory_id, processed_count,
-                   is_complete, updated_at
+                   is_complete, updated_at, max_memory_id
             FROM intelligence_progress
             WHERE chat_id = ?
         """, (chat_id,)).fetchone()
@@ -371,29 +392,27 @@ def get_training_status(chat_id, db_name=DB_DEFAULT):
                 "processed": 0,
                 "complete": False,
                 "last_memory_id": 0,
+                "max_memory_id": 0,
                 "updated_at": None,
                 "words": 0,
                 "phrases": 0,
                 "associations": 0
             }
 
-        last_id, processed, complete, updated_at = progress
+        last_id, processed, complete, updated_at, max_id = progress
 
         words = conn.execute("""
-            SELECT COUNT(*)
-            FROM intelligence_words
+            SELECT COUNT(*) FROM intelligence_words
             WHERE chat_id = ?
         """, (chat_id,)).fetchone()[0]
 
         phrases = conn.execute("""
-            SELECT COUNT(*)
-            FROM intelligence_phrases
+            SELECT COUNT(*) FROM intelligence_phrases
             WHERE chat_id = ?
         """, (chat_id,)).fetchone()[0]
 
         associations = conn.execute("""
-            SELECT COUNT(*)
-            FROM intelligence_associations
+            SELECT COUNT(*) FROM intelligence_associations
             WHERE chat_id = ?
         """, (chat_id,)).fetchone()[0]
 
@@ -402,11 +421,343 @@ def get_training_status(chat_id, db_name=DB_DEFAULT):
             "processed": processed,
             "complete": bool(complete),
             "last_memory_id": last_id,
+            "max_memory_id": max_id,
             "updated_at": updated_at,
             "words": words,
             "phrases": phrases,
             "associations": associations
         }
+
+    finally:
+        conn.close()
+
+
+def get_chats_for_training(db_name=DB_DEFAULT):
+    init_intelligence_database(db_name)
+    conn = _connect(db_name)
+
+    try:
+        chats = conn.execute("""
+            SELECT DISTINCT chat_id
+            FROM chat_memories
+            ORDER BY chat_id
+        """).fetchall()
+
+        return [row[0] for row in chats]
+
+    finally:
+        conn.close()
+
+
+# =====================================================
+# ОБУЧЕНИЕ НА НОВЫХ СООБЩЕНИЯХ
+# =====================================================
+
+def learn_new_message(
+    chat_id,
+    message_id,
+    user_id,
+    text,
+    username=None,
+    first_name=None,
+    reply_to_message_id=None,
+    db_name=DB_DEFAULT
+):
+    """
+    Запоминает новое сообщение независимо от того,
+    включено ли использование интеллекта.
+    """
+
+    if not text:
+        return False
+
+    text = text.strip()[:MAX_MESSAGE_LENGTH]
+
+    if not text:
+        return False
+
+    init_intelligence_database(db_name)
+    conn = _connect(db_name)
+
+    try:
+        cursor = conn.execute("""
+            INSERT OR IGNORE INTO intelligence_messages (
+                chat_id, message_id, user_id,
+                username, first_name,
+                reply_to_message_id, text, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            chat_id,
+            message_id,
+            user_id,
+            username,
+            first_name,
+            reply_to_message_id,
+            text,
+            _now()
+        ))
+
+        if cursor.rowcount == 0:
+            return False
+
+        _learn_text(conn, chat_id, text)
+        conn.commit()
+        return True
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
+        conn.close()
+
+
+# =====================================================
+# НАСТРОЙКИ ИНТЕЛЛЕКТА
+# =====================================================
+
+def get_intelligence_settings(chat_id, db_name=DB_DEFAULT):
+    init_intelligence_database(db_name)
+    conn = _connect(db_name)
+
+    try:
+        row = conn.execute("""
+            SELECT enabled, activity
+            FROM intelligence_settings
+            WHERE chat_id = ?
+        """, (chat_id,)).fetchone()
+
+        if row is None:
+            return {
+                "enabled": False,
+                "activity": 10
+            }
+
+        return {
+            "enabled": bool(row[0]),
+            "activity": row[1]
+        }
+
+    finally:
+        conn.close()
+
+
+def set_intelligence_enabled(
+    chat_id,
+    enabled,
+    db_name=DB_DEFAULT
+):
+    init_intelligence_database(db_name)
+    conn = _connect(db_name)
+
+    try:
+        conn.execute("""
+            INSERT INTO intelligence_settings
+                (chat_id, enabled, activity)
+            VALUES (?, ?, 10)
+            ON CONFLICT(chat_id)
+            DO UPDATE SET enabled = excluded.enabled
+        """, (chat_id, int(bool(enabled))))
+
+        conn.commit()
+
+    finally:
+        conn.close()
+
+
+def set_intelligence_activity(
+    chat_id,
+    percent,
+    db_name=DB_DEFAULT
+):
+    if not 0 <= percent <= 100:
+        raise ValueError(
+            "Активность должна быть от 0 до 100."
+        )
+
+    init_intelligence_database(db_name)
+    conn = _connect(db_name)
+
+    try:
+        conn.execute("""
+            INSERT INTO intelligence_settings
+                (chat_id, enabled, activity)
+            VALUES (?, 0, ?)
+            ON CONFLICT(chat_id)
+            DO UPDATE SET activity = excluded.activity
+        """, (chat_id, percent))
+
+        conn.commit()
+
+    finally:
+        conn.close()
+
+
+def is_intelligence_enabled(chat_id, db_name=DB_DEFAULT):
+    return get_intelligence_settings(
+        chat_id, db_name
+    )["enabled"]
+
+
+def should_start_conversation(
+    chat_id,
+    db_name=DB_DEFAULT
+):
+    """
+    Проверяет вероятность самостоятельного вступления.
+    Прямые ответы должны проверяться отдельно.
+    """
+
+    settings = get_intelligence_settings(
+        chat_id, db_name
+    )
+
+    if not settings["enabled"]:
+        return False
+
+    activity = settings["activity"]
+
+    if activity <= 0:
+        return False
+
+    return random.randint(1, 100) <= activity
+
+
+# =====================================================
+# ПОИСК ПОДХОДЯЩИХ ФРАЗ
+# =====================================================
+
+def find_relevant_phrases(
+    chat_id,
+    text,
+    limit=5,
+    db_name=DB_DEFAULT
+):
+    """
+    Ищет фразы из накопленной памяти,
+    связанные со словами текущего сообщения.
+
+    Это поиск по ассоциациям, а не полноценное
+    понимание смысла текста.
+    """
+
+    query_words = {
+        word for word in _extract_words(text)
+        if word not in STOP_WORDS
+    }
+
+    if not query_words:
+        return []
+
+    conn = _connect(db_name)
+
+    try:
+        rows = conn.execute("""
+            SELECT phrase, frequency
+            FROM intelligence_phrases
+            WHERE chat_id = ?
+            ORDER BY frequency DESC
+            LIMIT 500
+        """, (chat_id,)).fetchall()
+
+        scored = []
+
+        for phrase, frequency in rows:
+            phrase_words = set(_extract_words(phrase))
+            overlap = query_words.intersection(phrase_words)
+
+            if not overlap:
+                continue
+
+            score = len(overlap) * 2 + min(frequency, 10) * 0.1
+
+            scored.append((
+                score,
+                frequency,
+                phrase
+            ))
+
+        scored.sort(
+            key=lambda item: (item[0], item[1]),
+            reverse=True
+        )
+
+        return [
+            item[2]
+            for item in scored[:limit]
+        ]
+
+    finally:
+        conn.close()
+
+
+# =====================================================
+# ИСТОРИЯ ГЕНЕРАЦИИ И ЗАЩИТА ОТ ПОВТОРОВ
+# =====================================================
+
+def was_recently_generated(
+    chat_id,
+    text,
+    minutes=60,
+    db_name=DB_DEFAULT
+):
+    conn = _connect(db_name)
+
+    try:
+        row = conn.execute("""
+            SELECT 1
+            FROM intelligence_generation
+            WHERE chat_id = ?
+              AND text = ?
+              AND created_at >= ?
+            LIMIT 1
+        """, (
+            chat_id,
+            text,
+            datetime.fromtimestamp(
+                datetime.now(timezone.utc).timestamp()
+                - minutes * 60,
+                timezone.utc
+            ).isoformat()
+        )).fetchone()
+
+        return row is not None
+
+    finally:
+        conn.close()
+
+
+def record_generation(
+    chat_id,
+    text,
+    db_name=DB_DEFAULT
+):
+    if not text:
+        return
+
+    conn = _connect(db_name)
+
+    try:
+        conn.execute("""
+            INSERT INTO intelligence_generation
+                (chat_id, text, created_at)
+            VALUES (?, ?, ?)
+        """, (chat_id, text, _now()))
+
+        # Оставляем только последние 200 записей на чат.
+        conn.execute("""
+            DELETE FROM intelligence_generation
+            WHERE rowid IN (
+                SELECT rowid
+                FROM intelligence_generation
+                WHERE chat_id = ?
+                ORDER BY created_at DESC
+                LIMIT -1 OFFSET 200
+            )
+        """, (chat_id,))
+
+        conn.commit()
 
     finally:
         conn.close()
