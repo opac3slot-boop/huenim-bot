@@ -1,4 +1,3 @@
-
 import hashlib
 import os
 import random
@@ -63,6 +62,27 @@ def init_demotivator_database(db_name=DB_DEFAULT):
                 local_path TEXT NOT NULL,
                 added_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(chat_id, file_unique_id)
+            )
+        """)
+
+        # Связь отправленного демотиватора с исходной фотографией.
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS demotivator_messages (
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                image_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (chat_id, message_id)
+            )
+        """)
+
+        # Временная связь между созданным файлом демотиватора
+        # и исходной фотографией до отправки сообщения в Telegram.
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS demotivator_pending (
+                output_path TEXT PRIMARY KEY,
+                chat_id INTEGER NOT NULL,
+                image_id INTEGER NOT NULL
             )
         """)
 
@@ -184,6 +204,194 @@ def get_photo_archive_stats(chat_id, db_name=DB_DEFAULT):
     missing = total - found
 
     return total, found, missing
+
+
+# =========================
+# СВЯЗЬ ДЕМОТИВАТОРА С ФОТО
+# =========================
+
+def register_demotivator_message(
+    chat_id,
+    message_id,
+    output_path,
+    db_name=DB_DEFAULT
+):
+    """
+    Привязывает отправленное сообщение Telegram
+    к исходной фотографии из архива.
+    """
+
+    with sqlite3.connect(db_name) as con:
+        row = con.execute(
+            """
+            SELECT image_id
+            FROM demotivator_pending
+            WHERE output_path = ? AND chat_id = ?
+            """,
+            (str(output_path), chat_id)
+        ).fetchone()
+
+        if not row:
+            return False
+
+        image_id = row[0]
+
+        con.execute("""
+            INSERT OR REPLACE INTO demotivator_messages
+                (chat_id, message_id, image_id)
+            VALUES (?, ?, ?)
+        """, (chat_id, message_id, image_id))
+
+        con.execute(
+            """
+            DELETE FROM demotivator_pending
+            WHERE output_path = ? AND chat_id = ?
+            """,
+            (str(output_path), chat_id)
+        )
+
+    return True
+
+
+def discard_pending_demotivator(output_path, db_name=DB_DEFAULT):
+    """
+    Удаляет только временную связь для файла,
+    который не удалось отправить.
+    """
+
+    if not output_path:
+        return
+
+    with sqlite3.connect(db_name) as con:
+        con.execute(
+            """
+            DELETE FROM demotivator_pending
+            WHERE output_path = ?
+            """,
+            (str(output_path),)
+        )
+
+
+# =========================
+# УДАЛЕНИЕ ИСХОДНОЙ ФОТОГРАФИИ
+# =========================
+
+def delete_demotivator_source(chat_id, message_id, db_name=DB_DEFAULT):
+    """
+    Удаляет исходную фотографию демотиватора:
+    1. Находит связь по сообщению бота.
+    2. Проверяет, что файл находится в архиве нужного чата.
+    3. Проверяет, что этот файл не используется другой записью.
+    4. Удаляет только выбранный файл и запись chat_images.
+
+    Само сообщение-демотиватор в Telegram не удаляется.
+
+    При любой неопределённости ничего не удаляет.
+    """
+
+    try:
+        with sqlite3.connect(db_name, timeout=30) as con:
+            con.execute("BEGIN IMMEDIATE")
+
+            mapping = con.execute(
+                """
+                SELECT image_id
+                FROM demotivator_messages
+                WHERE chat_id = ? AND message_id = ?
+                """,
+                (chat_id, message_id)
+            ).fetchone()
+
+            if not mapping:
+                con.rollback()
+                return "not_found"
+
+            image_id = mapping[0]
+
+            image_row = con.execute(
+                """
+                SELECT local_path
+                FROM chat_images
+                WHERE id = ? AND chat_id = ?
+                """,
+                (image_id, chat_id)
+            ).fetchone()
+
+            if not image_row:
+                con.rollback()
+                return "not_found"
+
+            local_path = image_row[0]
+
+            if not local_path:
+                con.rollback()
+                return "unsafe_path"
+
+            archive_chat_dir = (
+                IMAGE_DIR / str(chat_id)
+            ).resolve()
+
+            photo_path = Path(local_path).resolve()
+
+            # Защита от удаления файлов за пределами
+            # папки архива фотографий нужного чата.
+            try:
+                photo_path.relative_to(archive_chat_dir)
+            except ValueError:
+                con.rollback()
+                return "unsafe_path"
+
+            if not photo_path.is_file():
+                con.rollback()
+                return "missing_file"
+
+            # Не удаляем файл, если на него ссылается
+            # другая запись архива.
+            shared = con.execute(
+                """
+                SELECT COUNT(*)
+                FROM chat_images
+                WHERE local_path = ? AND id != ?
+                """,
+                (local_path, image_id)
+            ).fetchone()[0]
+
+            if shared:
+                con.rollback()
+                return "shared_path"
+
+            # Удаляем только конкретный файл.
+            photo_path.unlink()
+
+            # Удаляем только соответствующую запись архива.
+            con.execute(
+                """
+                DELETE FROM chat_images
+                WHERE id = ? AND chat_id = ?
+                """,
+                (image_id, chat_id)
+            )
+
+            # Убираем связи демотиваторов с этой фотографией,
+            # чтобы повторная команда не пыталась удалить её снова.
+            con.execute(
+                """
+                DELETE FROM demotivator_messages
+                WHERE image_id = ? AND chat_id = ?
+                """,
+                (image_id, chat_id)
+            )
+
+            con.commit()
+
+        return "deleted"
+
+    except Exception as error:
+        print(
+            f"Ошибка удаления исходной фотографии "
+            f"в чате {chat_id}, сообщение {message_id}: {error}"
+        )
+        return "error"
 
 
 # =========================
@@ -349,6 +557,7 @@ def draw_centered_lines(
 def create_demotivator(chat_id, db_name=DB_DEFAULT):
 
     # Получаем память и фотографии текущего чата.
+    # Вместе с путём фотографии получаем её ID в архиве.
 
     with sqlite3.connect(db_name) as con:
         memories = [
@@ -362,14 +571,11 @@ def create_demotivator(chat_id, db_name=DB_DEFAULT):
             """, (chat_id,)).fetchall()
         ]
 
-        photos = [
-            row[0]
-            for row in con.execute("""
-                SELECT local_path
-                FROM chat_images
-                WHERE chat_id = ?
-            """, (chat_id,)).fetchall()
-        ]
+        photos = con.execute("""
+            SELECT id, local_path
+            FROM chat_images
+            WHERE chat_id = ?
+        """, (chat_id,)).fetchall()
 
     memories = list(dict.fromkeys(
         text.strip()
@@ -378,8 +584,8 @@ def create_demotivator(chat_id, db_name=DB_DEFAULT):
     ))
 
     photos = [
-        path
-        for path in photos
+        (image_id, path)
+        for image_id, path in photos
         if path and os.path.isfile(path)
     ]
 
@@ -389,7 +595,7 @@ def create_demotivator(chat_id, db_name=DB_DEFAULT):
     if len(memories) < 2:
         return None, "нужно хотя бы две разные фразы в памяти этого чата"
 
-    photo_path = random.choice(photos)
+    image_id, photo_path = random.choice(photos)
     title, subtitle = random.sample(memories, 2)
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -708,5 +914,29 @@ def create_demotivator(chat_id, db_name=DB_DEFAULT):
 
     except Exception as error:
         return None, f"не удалось сохранить демотиватор: {error}"
+
+    # Сохраняем временную связь с исходной фотографией.
+    # После отправки сообщения она будет привязана
+    # к конкретному message_id в Telegram.
+
+    try:
+        with sqlite3.connect(db_name) as con:
+            con.execute("""
+                INSERT OR REPLACE INTO demotivator_pending
+                    (output_path, chat_id, image_id)
+                VALUES (?, ?, ?)
+            """, (
+                str(output_path),
+                chat_id,
+                image_id
+            ))
+
+    except Exception as error:
+        try:
+            output_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        return None, f"не удалось сохранить связь с фотографией: {error}"
 
     return str(output_path), None
